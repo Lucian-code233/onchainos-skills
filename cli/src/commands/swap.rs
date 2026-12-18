@@ -182,11 +182,13 @@ pub async fn execute(ctx: &Context, cmd: SwapCommand) -> Result<()> {
         } => {
             let chain_index = crate::chains::resolve_chain(&chain);
             crate::chains::ensure_supported_chain(&chain_index, &chain)?;
+            validate_swap_mode(&swap_mode)?;
+            let amount_token = amount_token_for_swap_mode(&from, &to, &swap_mode);
             let raw_amount = resolve_amount_arg(
                 &mut client,
                 amount.as_deref(),
                 readable_amount.as_deref(),
-                &from,
+                amount_token,
                 &chain_index,
             )
             .await?;
@@ -286,11 +288,13 @@ pub async fn execute(ctx: &Context, cmd: SwapCommand) -> Result<()> {
         } => {
             let chain_index = crate::chains::resolve_chain(&chain);
             crate::chains::ensure_supported_chain(&chain_index, &chain)?;
+            validate_swap_mode(&swap_mode)?;
+            let amount_token = amount_token_for_swap_mode(&from, &to, &swap_mode);
             let raw_amount = resolve_amount_arg(
                 &mut client,
                 amount.as_deref(),
                 readable_amount.as_deref(),
-                &from,
+                amount_token,
                 &chain_index,
             )
             .await?;
@@ -369,11 +373,13 @@ pub async fn execute(ctx: &Context, cmd: SwapCommand) -> Result<()> {
             let chain_index = crate::chains::resolve_chain(&chain);
             let run = async {
                 crate::chains::ensure_supported_chain(&chain_index, &chain)?;
+                validate_swap_mode(&swap_mode)?;
+                let amount_token = amount_token_for_swap_mode(&from, &to, &swap_mode);
                 let raw_amount = resolve_amount_arg(
                     &mut client,
                     amount.as_deref(),
                     readable_amount.as_deref(),
-                    &from,
+                    amount_token,
                     &chain_index,
                 )
                 .await?;
@@ -472,13 +478,23 @@ pub(crate) fn classify_swap_response(value: &mut Value) {
     }
 }
 
+/// Select which token's decimals apply when converting `--readable-amount`.
+/// Under `exactOut`, the amount is denominated in the `to` token; under `exactIn`, the `from` token.
+fn amount_token_for_swap_mode<'a>(from: &'a str, to: &'a str, swap_mode: &str) -> &'a str {
+    if swap_mode == "exactOut" {
+        to
+    } else {
+        from
+    }
+}
+
 /// Resolve the effective raw amount from either --amount (raw) or --readable-amount (human-readable).
 /// If --readable-amount is given, fetches token decimals via token info and converts.
 pub(crate) async fn resolve_amount_arg(
     client: &mut ApiClient,
     amount: Option<&str>,
     readable_amount: Option<&str>,
-    from: &str,
+    token: &str,
     chain_index: &str,
 ) -> Result<String> {
     if let Some(amt) = amount {
@@ -491,20 +507,20 @@ pub(crate) async fn resolve_amount_arg(
         if readable.is_empty() {
             bail!("--readable-amount must not be empty");
         }
-        let resolved_from = resolve_token_address(chain_index, from);
-        let info = crate::commands::token::fetch_info(client, &resolved_from, chain_index)
+        let resolved_token = resolve_token_address(chain_index, token);
+        let info = crate::commands::token::fetch_info(client, &resolved_token, chain_index)
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
                     "Failed to fetch token decimals for {}: {}. Use --amount with raw units instead.",
-                    resolved_from, e
+                    resolved_token, e
                 )
             })?;
         let info_arr = info.as_array().filter(|a| !a.is_empty()).ok_or_else(|| {
             anyhow::anyhow!(
                 "Token not found for address {} on chain {}. Verify the address is correct. \
                  Use --amount with raw units instead.",
-                resolved_from,
+                resolved_token,
                 chain_index
             )
         })?;
@@ -513,15 +529,15 @@ pub(crate) async fn resolve_amount_arg(
                 anyhow::anyhow!(
                     "Invalid decimal value \"{}\" for token {}",
                     s,
-                    resolved_from
+                    resolved_token
                 )
             })?,
             serde_json::Value::Number(n) => n.as_u64().ok_or_else(|| {
-                anyhow::anyhow!("Invalid decimal value for token {}", resolved_from)
+                anyhow::anyhow!("Invalid decimal value for token {}", resolved_token)
             })? as u32,
             _ => anyhow::bail!(
                 "Token decimal not found for {}. Use --amount with raw units instead.",
-                resolved_from
+                resolved_token
             ),
         };
         return readable_to_minimal_str(readable, decimal);
@@ -1990,6 +2006,27 @@ mod tests {
         let err = validate_swap_mode("bad").unwrap_err();
         assert!(err.to_string().contains("exactIn"));
         assert!(err.to_string().contains("exactOut"));
+    }
+
+    #[test]
+    fn test_amount_token_for_swap_mode_selects_expected_side() {
+        assert_eq!(amount_token_for_swap_mode("weth", "usdc", "exactIn"), "weth");
+        assert_eq!(
+            amount_token_for_swap_mode("weth", "usdc", "exactOut"),
+            "usdc"
+        );
+    }
+
+    #[test]
+    fn test_exact_out_readable_amount_scales_by_to_token_decimals() {
+        // WETH (18 decimals) -> USDC (6 decimals), buying 10 USDC under exactOut.
+        let token = amount_token_for_swap_mode("weth", "usdc", "exactOut");
+        let decimals = if token == "usdc" { 6 } else { 18 };
+        assert_eq!(readable_to_minimal_str("10", decimals).unwrap(), "10000000");
+        assert_eq!(
+            readable_to_minimal_str("0.00001", decimals).unwrap(),
+            "10"
+        );
     }
 
     // ── gasLevel validation ───────────────────────────────────────────
