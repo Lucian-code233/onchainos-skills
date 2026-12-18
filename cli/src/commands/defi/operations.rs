@@ -17,6 +17,39 @@ struct TokenInfo<'a> {
 
 // ── Main entry point ────────────────────────────────────────────────
 
+/// Parse and validate a decimal `--slippage` value in `[0.0, 0.2]` (e.g., `"0.01"` = 1%).
+/// Returns the trimmed string slice and parsed float; rejects `%`-suffixed, malformed,
+/// negative, non-finite, or `> 0.2` (20%) values.
+fn parse_and_validate_slippage(raw: &str) -> Result<(&str, f64)> {
+    let trimmed = raw.trim();
+    if trimmed.ends_with('%') {
+        bail!(
+            "--slippage is decimal here (e.g. 0.01 for 1%, 0.005 for 0.5%). \
+             Drop the '%' and divide by 100, got \"{}\"",
+            trimmed
+        );
+    }
+    let val: f64 = trimmed.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid --slippage \"{}\". Expected a decimal number between 0 and 0.2 (e.g., 0.01 for 1%).",
+            raw
+        )
+    })?;
+    if !val.is_finite() || val < 0.0 {
+        bail!(
+            "Invalid --slippage \"{}\". Slippage must be a finite number between 0 and 0.2.",
+            raw
+        );
+    }
+    if val > 0.2 {
+        bail!(
+            "Slippage {:.1}% exceeds maximum allowed 20%. Reduce --slippage and retry.",
+            val * 100.0
+        );
+    }
+    Ok((trimmed, val))
+}
+
 /// High-level invest: route to V3 or standard based on investType
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn cmd_invest(
@@ -110,13 +143,8 @@ pub(crate) async fn cmd_invest(
     };
 
     // 5.5 Slippage guard
-    let slippage_val: f64 = slippage.parse().unwrap_or(0.0);
-    if slippage_val > 0.2 {
-        bail!(
-            "Slippage {:.1}% exceeds maximum allowed 20%. Reduce --slippage and retry.",
-            slippage_val * 100.0
-        );
-    } else if slippage_val > 0.1 {
+    let (slippage, slippage_val) = parse_and_validate_slippage(slippage)?;
+    if slippage_val > 0.1 {
         eprintln!(
             "⚠️  WARNING: Slippage tolerance is {:.1}% (> 10%). High slippage may result in significant value loss.",
             slippage_val * 100.0
@@ -648,8 +676,8 @@ pub(crate) async fn cmd_withdraw(
 ) -> Result<JsonValue> {
     let chain_index = crate::chains::resolve_chain(chain);
 
-    // Slippage warning for withdraw
-    let slippage_val: f64 = slippage.parse().unwrap_or(0.0);
+    // Slippage guard for withdraw (consistent with invest)
+    let (slippage, slippage_val) = parse_and_validate_slippage(slippage)?;
     if slippage_val > 0.1 {
         eprintln!(
             "⚠️  WARNING: Slippage tolerance is {:.1}% (> 10%). High slippage may result in significant value loss.",
@@ -1085,5 +1113,36 @@ mod tests {
         let mut non_array = json!({ "dataList": "oops" });
         annotate_datalist_value_normalized(&mut non_array);
         assert_eq!(non_array, json!({ "dataList": "oops" }));
+    }
+
+    #[test]
+    fn parse_and_validate_slippage_accepts_valid_decimal_range() {
+        assert_eq!(parse_and_validate_slippage("0.01").unwrap(), ("0.01", 0.01));
+        assert_eq!(parse_and_validate_slippage("0").unwrap(), ("0", 0.0));
+        assert_eq!(parse_and_validate_slippage("0.2").unwrap(), ("0.2", 0.2));
+        assert_eq!(
+            parse_and_validate_slippage(" 0.05 ").unwrap(),
+            ("0.05", 0.05)
+        );
+    }
+
+    #[test]
+    fn parse_and_validate_slippage_rejects_over_cap_and_padded_values() {
+        let err = parse_and_validate_slippage("0.25").unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum allowed 20%"));
+        assert!(parse_and_validate_slippage("0.5 ").is_err());
+        assert!(parse_and_validate_slippage("1").is_err());
+    }
+
+    #[test]
+    fn parse_and_validate_slippage_rejects_malformed_negative_and_non_finite() {
+        assert!(parse_and_validate_slippage("").is_err());
+        assert!(parse_and_validate_slippage("abc").is_err());
+        assert!(parse_and_validate_slippage("50%").is_err());
+        assert!(parse_and_validate_slippage("0.5%").is_err());
+        assert!(parse_and_validate_slippage("-0.1").is_err());
+        assert!(parse_and_validate_slippage("NaN").is_err());
+        assert!(parse_and_validate_slippage("inf").is_err());
+        assert!(parse_and_validate_slippage("-inf").is_err());
     }
 }
