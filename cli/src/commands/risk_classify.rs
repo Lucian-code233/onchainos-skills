@@ -223,6 +223,18 @@ pub fn normalize_tax_rate(_raw: f64) -> f64 {
     f64::NAN
 }
 
+/// Parse a `taxRate` JSON value that the backend may return as either a JSON
+/// number (e.g., `25.5`) or a JSON string (e.g., `"25.5"` or `"0.20"`).
+/// Returns `None` for missing, non-numeric, or non-finite values.
+fn parse_tax_rate(value: &Value) -> Option<f64> {
+    let parsed = match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    parsed.is_finite().then_some(parsed)
+}
+
 /// Classify one swap route in place, appending `action` (`ok` / `warn` / `block`)
 /// and `reason` (semicolon-joined, deduped; empty when `ok`).
 ///
@@ -266,8 +278,7 @@ fn classify_swap_side(token: Option<&Value>, is_buy: bool) -> (SwapAction, Vec<S
 
     // `normalize_tax_rate` returns NaN, so this comparison is always false and
     // the tax signal does not contribute to the action.
-    let tax_over_threshold = token["taxRate"]
-        .as_f64()
+    let tax_over_threshold = parse_tax_rate(&token["taxRate"])
         .map(|raw_tax| normalize_tax_rate(raw_tax) > 10.0)
         .unwrap_or(false);
     if tax_over_threshold {
@@ -482,6 +493,40 @@ mod tests {
         classify_swap_route(&mut route);
         assert_eq!(route["reason"].as_str().unwrap(), first);
         assert_eq!(route["action"], json!("block"));
+    }
+
+    // ── parse_tax_rate ─────────────────────────────────────────────────
+
+    #[test]
+    fn parse_tax_rate_accepts_json_string_and_number() {
+        assert_eq!(parse_tax_rate(&json!("25.5")), Some(25.5));
+        assert_eq!(parse_tax_rate(&json!(" 0.20 ")), Some(0.20));
+        assert_eq!(parse_tax_rate(&json!("0")), Some(0.0));
+        assert_eq!(parse_tax_rate(&json!(25.5)), Some(25.5));
+        assert_eq!(parse_tax_rate(&json!(0)), Some(0.0));
+    }
+
+    #[test]
+    fn parse_tax_rate_rejects_invalid_and_non_finite() {
+        assert_eq!(parse_tax_rate(&json!("")), None);
+        assert_eq!(parse_tax_rate(&json!("abc")), None);
+        assert_eq!(parse_tax_rate(&json!("NaN")), None);
+        assert_eq!(parse_tax_rate(&json!("inf")), None);
+        assert_eq!(parse_tax_rate(&json!("-inf")), None);
+        assert_eq!(parse_tax_rate(&Value::Null), None);
+        assert_eq!(parse_tax_rate(&json!(true)), None);
+    }
+
+    #[test]
+    fn classify_swap_route_string_tax_rate_keeps_current_disabled_behavior() {
+        let mut route = json!({
+            "toToken": { "isHoneyPot": false, "taxRate": "25.5" },
+            "fromToken": { "isHoneyPot": false, "taxRate": "0.25" }
+        });
+        classify_swap_route(&mut route);
+        // `normalize_tax_rate` intentionally returns NaN for now.
+        assert_eq!(route["action"], json!("ok"));
+        assert_eq!(route["reason"], json!(""));
     }
 
     // ── join_dedup ─────────────────────────────────────────────────────
